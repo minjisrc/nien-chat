@@ -85,12 +85,13 @@ impl eframe::App for App {
             ui.allocate_ui(size, |ui| {
                 chat_view::show(ui, &mut self.scrollback, &mut self.view, &mut self.emotes, removed_height);
             });
-            self.composer.show(ui, &self.inbox, &self.commands);
+            self.composer.show(ui, &self.inbox, &self.commands, &self.emotes, &self.scrollback);
             if self.picker.open {
                 ui.separator();
                 picker::show(ui, &mut self.picker, &mut self.emotes);
                 if let Some(name) = self.picker.picked.take() {
                     self.composer.insert(&name);
+                    ui.ctx().request_repaint();
                 }
             }
         });
