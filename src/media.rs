@@ -187,6 +187,7 @@ async fn catalog(http: &reqwest::Client, id: &str) -> HashMap<String, Arc<str>> 
     bttv(&mut out, &v["sharedEmotes"]);
     let v = json(http, format!("https://7tv.io/v3/users/twitch/{id}")).await;
     seventv(&mut out, &v["emote_set"]["emotes"]);
+    badges(http, id, &mut out).await;
     out
 }
 
@@ -215,6 +216,31 @@ fn seventv(out: &mut HashMap<String, Arc<str>>, emotes: &Value) {
     for e in list(emotes) {
         if let (Some(name), Some(host)) = (e["name"].as_str(), e["data"]["host"]["url"].as_str()) {
             out.insert(name.to_owned(), format!("https:{host}/1x.webp").into());
+        }
+    }
+}
+
+/// Badges need a logged-in user. Their keys start with U+0001 so they never match words.
+async fn badges(http: &reqwest::Client, id: &str, out: &mut HashMap<String, Arc<str>>) {
+    let Some(account) = crate::auth::account(http).await else { return };
+    let Ok(client_id) = std::env::var("TWITCH_CLIENT_ID") else { return };
+    let base = "https://api.twitch.tv/helix/chat/badges";
+    // Channel badges go last so they override the global ones.
+    for url in [format!("{base}/global"), format!("{base}?broadcaster_id={id}")] {
+        let request = http.get(url).bearer_auth(&account.token).header("Client-Id", &client_id);
+        let Ok(response) = request.send().await else { continue };
+        let Ok(body) = response.bytes().await else { continue };
+        let reply: Value = serde_json::from_slice(&body).unwrap_or_default();
+        for set in list(&reply["data"]) {
+            for version in list(&set["versions"]) {
+                if let (Some(set), Some(v), Some(url)) = (
+                    set["set_id"].as_str(),
+                    version["id"].as_str(),
+                    version["image_url_1x"].as_str(),
+                ) {
+                    out.insert(format!("\u{1}{set}/{v}"), url.into());
+                }
+            }
         }
     }
 }

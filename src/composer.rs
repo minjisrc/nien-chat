@@ -36,10 +36,17 @@ pub struct Composer {
     completion: Option<Completion>,
     /// Focus the input and move the cursor to the end on the next frame.
     refocus: bool,
+    /// Message being replied to: (id, preview).
+    reply: Option<(Box<str>, Box<str>)>,
 }
 
 impl Composer {
     pub fn focus(&mut self) {
+        self.refocus = true;
+    }
+
+    pub fn reply_to(&mut self, reply: (Box<str>, Box<str>)) {
+        self.reply = Some(reply);
         self.refocus = true;
     }
 
@@ -68,7 +75,8 @@ impl Composer {
 
     /// Space to reserve under the chat.
     pub fn height(&self) -> f32 {
-        if self.suggesting() { 88.0 } else { 56.0 }
+        let base = if self.suggesting() { 88.0 } else { 56.0 };
+        base + if self.reply.is_some() { 22.0 } else { 0.0 }
     }
 
     /// Completes ":emote" or a user name; repeated calls cycle through the matches.
@@ -194,6 +202,16 @@ impl Composer {
             return;
         };
 
+        if let Some((_, preview)) = &self.reply {
+            let mut cancel = false;
+            ui.horizontal(|ui| {
+                cancel = ui.small_button("×").clicked();
+                ui.label(format!("Replying to {preview}"));
+            });
+            if cancel {
+                self.reply = None;
+            }
+        }
         self.suggestions(ui, emotes);
         ui.horizontal(|ui| {
             if ui.button("Log out").clicked() {
@@ -251,7 +269,7 @@ impl Composer {
             "Too fast: wait a few seconds."
         } else {
             sent.push_back(Instant::now());
-            let _ = commands.send(Command::Send(text));
+            let _ = commands.send(Command::Send { text, reply: self.reply.take() });
             self.draft.clear();
             ""
         };

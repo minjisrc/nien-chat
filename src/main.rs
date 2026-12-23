@@ -130,6 +130,8 @@ impl eframe::App for App {
             }
         }
         if let Some(changed) = changed {
+            // Reload catalogs: badges depend on the login.
+            self.tabs.iter_mut().for_each(|t| t.room = None);
             for (n, tab) in self.tabs.iter().enumerate() {
                 if n != changed {
                     let _ = tab.commands.send(net::Command::Reconnect);
@@ -237,6 +239,9 @@ impl App {
                 chat_view::show(ui, &mut tab.scrollback, &mut tab.view, &mut self.emotes, removed);
             });
         });
+        if let Some(reply) = tab.view.reply.take() {
+            tab.composer.reply_to(reply);
+        }
         tab.composer.show(ui, &tab.inbox, &tab.commands, &mut self.emotes, &tab.scrollback);
 
         if self.picker.open {

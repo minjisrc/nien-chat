@@ -7,6 +7,10 @@ pub struct ChatMessage {
     pub deleted: bool,
     /// Mentions the logged-in user.
     pub mention: bool,
+    /// Raw "badges" tag: "set/version,set/version".
+    pub badges: Box<str>,
+    /// Preview of the message this one replies to.
+    pub reply: Option<Box<str>>,
     /// Sent before this tab joined.
     pub historical: bool,
     pub name: Box<str>,
@@ -28,6 +32,8 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
 
     let mut name = prefix.split('!').next()?.to_string();
     let mut color = None;
+    let mut badges = "";
+    let (mut parent_name, mut parent_body) = (String::new(), String::new());
     let mut id = "";
     let login = name.clone();
     let mut ranges = "";
@@ -36,6 +42,9 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
             Some(("display-name", v)) if !v.is_empty() => name = unescape(v),
             Some(("color", v)) => color = parse_color(v),
             Some(("emotes", v)) => ranges = v,
+            Some(("badges", v)) => badges = v,
+            Some(("reply-parent-display-name", v)) => parent_name = unescape(v),
+            Some(("reply-parent-msg-body", v)) => parent_body = unescape(v),
             Some(("id", v)) => id = v,
             _ => {}
         }
@@ -58,7 +67,7 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
         })
         .collect();
 
-    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, historical: false, name: name.into(), color, text: text.into(), emotes })
+    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, badges: badges.into(), reply: (!parent_name.is_empty()).then(|| preview(&parent_name, &parent_body)), historical: false, name: name.into(), color, text: text.into(), emotes })
 }
 
 /// A moderation action that hides messages.
@@ -106,6 +115,12 @@ pub fn mentions(text: &str, user: &str) -> bool {
         w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .eq_ignore_ascii_case(user)
     })
+}
+
+pub fn preview(name: &str, body: &str) -> Box<str> {
+    let short: String = body.chars().take(60).collect();
+    let dots = if short.len() < body.len() { "..." } else { "" };
+    format!("{name}: {short}{dots}").into()
 }
 
 fn parse_color(v: &str) -> Option<[u8; 3]> {

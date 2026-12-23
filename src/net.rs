@@ -14,7 +14,7 @@ use crate::irc::{self, ChatMessage};
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub enum Command {
-    Send(String),
+    Send { text: String, reply: Option<(Box<str>, Box<str>)> },
     Login,
     Logout,
     Reconnect,
@@ -241,13 +241,17 @@ async fn session(
                 }
             }
             Some(command) = commands.recv() => match command {
-                Command::Send(text) => {
+                Command::Send { text, reply } => {
                     let Some(a) = &account else { continue };
-                    ws.send(Message::text(format!("PRIVMSG #{channel} :{text}"))).await?;
+                    let parent = reply
+                        .as_ref()
+                        .map_or(String::new(), |(id, _)| format!("@reply-parent-msg-id={id} "));
+                    ws.send(Message::text(format!("{parent}PRIVMSG #{channel} :{text}"))).await?;
                     // Twitch does not echo our own messages back.
                     let body = text.strip_prefix("/me ").unwrap_or(&text);
                     let echo = format!("{own_tags} :{}!x PRIVMSG #{channel} :{body}", a.login);
-                    if let Some(msg) = irc::parse_privmsg(&echo) {
+                    if let Some(mut msg) = irc::parse_privmsg(&echo) {
+                        msg.reply = reply.map(|(_, preview)| preview);
                         net.push(msg);
                     }
                 }

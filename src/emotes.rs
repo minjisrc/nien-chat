@@ -103,9 +103,15 @@ impl Emotes {
         self.names = catalog
             .into_iter()
             .flatten()
+            .filter(|(n, _)| !n.starts_with('\u{1}'))
             .map(|(n, u)| (n.to_lowercase(), n.clone(), u.clone()))
             .collect();
         self.names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    pub fn badge_url(&self, key: &str) -> Option<Arc<str>> {
+        let catalog = self.catalogs.get(self.room.as_ref()?)?;
+        catalog.get(&format!("\u{1}{key}")).cloned()
     }
 
     pub fn width(&self, url: &str, height: f32) -> f32 {

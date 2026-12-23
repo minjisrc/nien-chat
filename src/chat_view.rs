@@ -16,6 +16,8 @@ pub struct ViewState {
     /// (width, pixels per point) used to measure the heights.
     measured_with: (f32, f32, u64),
     scrolled_up: bool,
+    /// Right-clicked message: (id, preview).
+    pub reply: Option<(Box<str>, Box<str>)>,
 }
 
 const ROW: f32 = 24.0;
@@ -23,6 +25,7 @@ const ROW: f32 = 24.0;
 enum Item {
     Text(Arc<Galley>),
     Emote(Arc<str>, f32),
+    Badge(Arc<str>),
 }
 
 /// Custom layout: egui cannot place images inside a LayoutJob.
@@ -61,6 +64,21 @@ fn layout(ui: &egui::Ui, msg: &ChatMessage, width: f32, emotes: &Emotes) -> (Vec
         row = row.max(size.y);
     };
 
+    if let Some(reply) = &msg.reply {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = width;
+        let format = TextFormat::simple(FontId::proportional(12.0), ui.visuals().weak_text_color());
+        job.append(&format!("↪ {reply}"), 0.0, format);
+        let galley = ui.painter().layout_job(job);
+        // Taking the full width forces the message onto the next row.
+        let size = egui::vec2(width, galley.size().y);
+        place(Item::Text(galley), size);
+    }
+    for badge in msg.badges.split(',') {
+        if let Some(url) = emotes.badge_url(badge) {
+            place(Item::Badge(url), egui::vec2(18.0, 18.0));
+        }
+    }
     let name = text(&format!("{}:", msg.name), name_color);
     let size = name.size();
     place(Item::Text(name), size);
@@ -122,11 +140,25 @@ pub fn show(ui: &mut egui::Ui, scrollback: &mut Scrollback, view: &mut ViewState
                         let tint = Color32::from_rgba_unmultiplied(230, 60, 60, 55);
                         ui.painter().rect_filled(row, 3.0, tint);
                     }
+                    if !line.msg.id.is_empty() {
+                        let row = egui::Rect::from_min_size(origin, egui::vec2(width, height - GAP));
+                        let id = ui.id().with(("row", &line.msg.id));
+                        if ui.interact(row, id, egui::Sense::click()).secondary_clicked() {
+                            let preview = crate::irc::preview(&line.msg.name, &line.msg.text);
+                            view.reply = Some((line.msg.id.clone(), preview));
+                        }
+                    }
                     for (offset, item) in layout(ui, &line.msg, width, emotes).0 {
                         let pos = origin + offset.to_vec2();
                         match item {
                             Item::Text(g) => {
                                 ui.painter().galley(pos, g, ui.visuals().text_color());
+                            }
+                            Item::Badge(url) => {
+                                let area = egui::Rect::from_min_size(pos, egui::vec2(18.0, 18.0));
+                                if ui.is_rect_visible(area) {
+                                    emotes.paint(ui, &url, area);
+                                }
                             }
                             Item::Emote(url, w) => {
                                 let area = egui::Rect::from_min_size(pos, egui::vec2(w, ROW));
