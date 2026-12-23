@@ -1,9 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::oneshot;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -32,6 +33,8 @@ pub struct Inbox {
     /// Pending login: (verification URL, user code).
     pub device: Option<(String, String)>,
     pub notice: String,
+    /// Set after login or logout so other tabs reconnect.
+    pub account_changed: bool,
 }
 
 pub fn lock(inbox: &Mutex<Inbox>) -> MutexGuard<'_, Inbox> {
@@ -63,12 +66,58 @@ impl Net {
     }
 }
 
+/// Twitch has no history API, so this uses the community service Chatterino uses.
+#[derive(Default)]
+struct History {
+    done: bool,
+    /// Ids already shown, to skip them if they also arrive live.
+    seen: HashSet<Box<str>>,
+}
+
+impl History {
+    async fn load(&mut self, net: &Net, channel: &str) {
+        self.done = true;
+        if std::env::var_os("TWITCH_CHAT_NO_HISTORY").is_some() {
+            return;
+        }
+        let count = net.limit.min(200);
+        let url = format!(
+            "https://recent-messages.robotty.de/api/v2/recent-messages/{channel}?limit={count}"
+        );
+        let request = net
+            .http
+            .get(url)
+            .header("User-Agent", "twitch-chat/0.1")
+            .timeout(Duration::from_secs(5));
+        let body = match request.send().await {
+            Ok(response) => response.bytes().await.ok(),
+            Err(_) => None,
+        };
+        let reply: Option<serde_json::Value> = body.and_then(|b| serde_json::from_slice(&b).ok());
+        let Some(lines) = reply.as_ref().and_then(|r| r["messages"].as_array()) else {
+            eprintln!("could not load the history of {channel}");
+            return;
+        };
+        for line in lines.iter().filter_map(|l| l.as_str()) {
+            if let Some(mut msg) = irc::parse_privmsg(line) {
+                let tags = line.split(' ').next().unwrap_or("");
+                msg.deleted = tags.contains("rm-deleted=1");
+                msg.historical = true;
+                self.seen.insert(msg.id.clone());
+                net.push(msg);
+            }
+        }
+    }
+}
+
 pub fn spawn(
     channel: String,
     limit: usize,
     inbox: Arc<Mutex<Inbox>>,
     ctx: egui::Context,
-) -> UnboundedSender<Command> {
+) -> (UnboundedSender<Command>, oneshot::Sender<()>) {
+    // Dropping the sender (closing the tab) stops this thread.
+    let (alive, closed) = oneshot::channel::<()>();
     let (tx, mut commands) = unbounded_channel();
     let own = tx.clone();
     std::thread::spawn(move || {
@@ -76,17 +125,18 @@ pub fn spawn(
             .enable_all()
             .build()
             .expect("failed to create the tokio runtime");
-        runtime.block_on(async move {
+        let run = async move {
             let http = reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("failed to create the HTTP client");
             let net = Net { inbox, ctx, http, limit };
             let mut delay = 1;
+            let mut history = History::default();
             loop {
                 net.update(|i| i.status = "connecting".into());
                 let mut joined = false;
-                let result = session(&net, &channel, &mut commands, &own, &mut joined).await;
+                let result = session(&net, &channel, &mut commands, &own, &mut joined, &mut history).await;
                 net.update(|i| i.user = None);
                 if let Err(e) = result {
                     eprintln!("connection lost: {e}");
@@ -98,9 +148,15 @@ pub fn spawn(
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 delay = (delay * 2).min(30);
             }
+        };
+        runtime.block_on(async {
+            tokio::select! {
+                _ = run => {}
+                _ = closed => {}
+            }
         });
     });
-    tx
+    (tx, alive)
 }
 
 async fn session(
@@ -109,6 +165,7 @@ async fn session(
     commands: &mut UnboundedReceiver<Command>,
     own: &UnboundedSender<Command>,
     joined: &mut bool,
+    history: &mut History,
 ) -> Result<(), Error> {
     let account = auth::account(&net.http).await;
     let connect = connect_async("wss://irc-ws.chat.twitch.tv:443");
@@ -163,7 +220,9 @@ async fn session(
                             i.deletions.push_back(deletion);
                         });
                     } else if let Some(msg) = irc::parse_privmsg(line) {
-                        net.push(msg);
+                        if !history.seen.remove(&msg.id) {
+                            net.push(msg);
+                        }
                     } else if line.contains(" ROOMSTATE #") {
                         *joined = true;
                         let room: Option<String> = line
@@ -174,6 +233,10 @@ async fn session(
                             i.user = account.as_ref().map(|a| a.login.clone());
                             i.room_id = room.or(i.room_id.take());
                         });
+                        // Live messages wait in the socket meanwhile, so order is kept.
+                        if !history.done {
+                            history.load(net, channel).await;
+                        }
                     }
                 }
             }
@@ -201,6 +264,7 @@ async fn session(
                         let result = auth::login(&net.http, show).await;
                         net.update(|i| {
                             i.device = None;
+                            i.account_changed |= result.is_ok();
                             i.notice = result.err().unwrap_or_default().into();
                         });
                         if result.is_ok() {
@@ -210,6 +274,7 @@ async fn session(
                 }
                 Command::Logout => {
                     auth::forget();
+                    net.update(|i| i.account_changed = true);
                     return Ok(());
                 }
                 Command::Reconnect => return Ok(()),

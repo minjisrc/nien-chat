@@ -1,7 +1,7 @@
 //! Login controls and message input.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -11,10 +11,21 @@ use crate::emotes::Emotes;
 use crate::net::{lock, Command, Inbox};
 use crate::scrollback::Scrollback;
 
+/// Send times, shared by all tabs: the rate limit is per account.
+static SENT: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+
+/// Emotes whose name starts with `query` (lowercase).
+fn emote_matches<'a>(emotes: &'a Emotes, query: &'a str) -> impl Iterator<Item = (String, Arc<str>)> + 'a {
+    let found = emotes.names.iter().filter(move |e| e.0.starts_with(query));
+    found.map(|e| (e.1.clone(), e.2.clone()))
+}
+
 /// State of a Tab cycle. It stays valid while the draft is unchanged.
 struct Completion {
     start: usize,
     matches: Vec<String>,
+    /// Started with ":", so the matches are emotes.
+    colon: bool,
     index: usize,
     result: String,
 }
@@ -22,13 +33,16 @@ struct Completion {
 #[derive(Default)]
 pub struct Composer {
     draft: String,
-    sent: VecDeque<Instant>,
     completion: Option<Completion>,
     /// Focus the input and move the cursor to the end on the next frame.
     refocus: bool,
 }
 
 impl Composer {
+    pub fn focus(&mut self) {
+        self.refocus = true;
+    }
+
     pub fn insert(&mut self, word: &str) {
         if !self.draft.is_empty() && !self.draft.ends_with(' ') {
             self.draft.push(' ');
@@ -38,7 +52,26 @@ impl Composer {
         self.refocus = true;
     }
 
-    /// Completes the last word; repeated calls cycle through the matches.
+    fn last_word(&self) -> (usize, &str) {
+        let start = self.draft.rfind(' ').map_or(0, |i| i + 1);
+        (start, &self.draft[start..])
+    }
+
+    fn cycle(&self) -> Option<&Completion> {
+        self.completion.as_ref().filter(|c| c.result == self.draft)
+    }
+
+    fn suggesting(&self) -> bool {
+        let word = self.last_word().1;
+        (word.len() > 1 && word.starts_with(':')) || self.cycle().is_some_and(|c| c.colon)
+    }
+
+    /// Space to reserve under the chat.
+    pub fn height(&self) -> f32 {
+        if self.suggesting() { 88.0 } else { 56.0 }
+    }
+
+    /// Completes ":emote" or a user name; repeated calls cycle through the matches.
     fn complete(&mut self, backwards: bool, emotes: &Emotes, chat: &Scrollback) {
         match &mut self.completion {
             Some(c) if c.result == self.draft => {
@@ -46,33 +79,34 @@ impl Composer {
                 c.index = (c.index + step) % c.matches.len();
             }
             _ => {
-                let start = self.draft.rfind(' ').map_or(0, |i| i + 1);
-                let word = &self.draft[start..];
+                let (start, word) = self.last_word();
+                let colon = word.starts_with(':');
                 let mention = word.starts_with('@');
-                let query = word.trim_start_matches('@').to_lowercase();
-                if word.is_empty() {
+                let query = word.trim_start_matches([':', '@']).to_lowercase();
+                if query.is_empty() {
                     return;
                 }
                 let mut matches: Vec<String> = Vec::new();
-                if !mention {
-                    let found = emotes.names.iter().filter(|e| e.0.starts_with(&query));
-                    matches.extend(found.map(|e| e.1.clone()));
-                }
-                // Most recent chatters first.
-                for line in chat.lines.iter().rev() {
-                    let msg = &line.msg;
-                    let name: &str = if msg.name.is_ascii() { &msg.name } else { &msg.login };
-                    if name.to_lowercase().starts_with(&query) {
-                        let name = if mention { format!("@{name}") } else { name.to_owned() };
-                        if !matches.contains(&name) {
-                            matches.push(name);
+                if colon {
+                    matches = emote_matches(emotes, &query).map(|(n, _)| n).collect();
+                } else {
+                    // Most recent chatters first.
+                    for line in chat.lines.iter().rev() {
+                        let msg = &line.msg;
+                        let name: &str = if msg.name.is_ascii() { &msg.name } else { &msg.login };
+                        if name.to_lowercase().starts_with(&query) {
+                            let name = if mention { format!("@{name}") } else { name.to_owned() };
+                            if !matches.contains(&name) {
+                                matches.push(name);
+                            }
                         }
                     }
                 }
                 if matches.is_empty() {
                     return;
                 }
-                self.completion = Some(Completion { start, matches, index: 0, result: String::new() });
+                let result = String::new();
+                self.completion = Some(Completion { start, matches, colon, index: 0, result });
             }
         }
         if let Some(c) = &mut self.completion {
@@ -84,8 +118,57 @@ impl Composer {
         }
     }
 
+    /// Row of emote thumbnails for the ":" being typed.
+    fn suggestions(&mut self, ui: &mut egui::Ui, emotes: &mut Emotes) {
+        if !self.suggesting() {
+            return;
+        }
+        let (start, query, current) = match self.cycle() {
+            Some(c) => {
+                let typed = c.matches[c.index].clone();
+                (c.start, None, Some(typed))
+            }
+            None => {
+                let (start, word) = self.last_word();
+                (start, Some(word[1..].to_lowercase()), None)
+            }
+        };
+        let list: Vec<(String, Arc<str>)> = match (&query, self.cycle()) {
+            (Some(q), _) => emote_matches(emotes, q).take(6).collect(),
+            (None, Some(c)) => c
+                .matches
+                .iter()
+                .skip(c.index / 6 * 6)
+                .take(6)
+                .filter_map(|m| emotes.names.iter().find(|e| &e.1 == m))
+                .map(|e| (e.1.clone(), e.2.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut chosen = None;
+        ui.horizontal(|ui| {
+            for (name, url) in &list {
+                let (area, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), egui::Sense::hover());
+                emotes.paint(ui, url, area);
+                if ui.selectable_label(current.as_ref() == Some(name), name).clicked() {
+                    chosen = Some(name.clone());
+                }
+            }
+            if list.is_empty() {
+                ui.label("No matching emotes.");
+            }
+        });
+        if let Some(name) = chosen {
+            self.draft.truncate(start);
+            self.draft.push_str(&name);
+            self.draft.push(' ');
+            self.completion = None;
+            self.refocus = true;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>,
-        emotes: &Emotes,
+        emotes: &mut Emotes,
         chat: &Scrollback,
     ) {
         let (user, device, notice) = {
@@ -111,6 +194,7 @@ impl Composer {
             return;
         };
 
+        self.suggestions(ui, emotes);
         ui.horizontal(|ui| {
             if ui.button("Log out").clicked() {
                 let _ = commands.send(Command::Logout);
@@ -157,15 +241,16 @@ impl Composer {
             return;
         }
         let window = Duration::from_secs(30);
-        while self.sent.front().is_some_and(|t| t.elapsed() > window) {
-            self.sent.pop_front();
+        let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+        while sent.front().is_some_and(|t| t.elapsed() > window) {
+            sent.pop_front();
         }
         let problem = if (text.starts_with('/') && !text.starts_with("/me ")) || text.starts_with('.') {
             "Only the /me command is supported."
-        } else if self.sent.len() >= 20 {
+        } else if sent.len() >= 20 {
             "Too fast: wait a few seconds."
         } else {
-            self.sent.push_back(Instant::now());
+            sent.push_back(Instant::now());
             let _ = commands.send(Command::Send(text));
             self.draft.clear();
             ""

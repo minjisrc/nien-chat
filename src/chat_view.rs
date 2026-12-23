@@ -117,6 +117,11 @@ pub fn show(ui: &mut egui::Ui, scrollback: &mut Scrollback, view: &mut ViewState
                 }
                 if y + height >= viewport.min.y - OVERSCAN {
                     let origin = rect.min + egui::vec2(0.0, y);
+                    if line.msg.mention {
+                        let row = egui::Rect::from_min_size(origin, egui::vec2(width, height - GAP));
+                        let tint = Color32::from_rgba_unmultiplied(230, 60, 60, 55);
+                        ui.painter().rect_filled(row, 3.0, tint);
+                    }
                     for (offset, item) in layout(ui, &line.msg, width, emotes).0 {
                         let pos = origin + offset.to_vec2();
                         match item {

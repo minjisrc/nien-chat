@@ -25,7 +25,7 @@ pub enum Request {
 }
 
 pub enum Reply {
-    Catalog(HashMap<String, Arc<str>>),
+    Catalog(String, HashMap<String, Arc<str>>),
     Image(Arc<str>, Option<Frames>),
 }
 
@@ -48,7 +48,10 @@ pub fn spawn(ctx: egui::Context) -> (UnboundedSender<Request>, mpsc::Receiver<Re
                 let (http, replies, ctx) = (http.clone(), replies.clone(), ctx.clone());
                 tokio::spawn(async move {
                     let reply = match request {
-                        Request::Catalog(id) => Reply::Catalog(catalog(&http, &id).await),
+                        Request::Catalog(id) => {
+                            let found = catalog(&http, &id).await;
+                            Reply::Catalog(id, found)
+                        }
                         Request::Image(url) => {
                             let still = url.ends_with(STILL);
                             // 7TV publishes a static variant: much smaller download.

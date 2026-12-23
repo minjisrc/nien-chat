@@ -6,6 +6,9 @@ use serde_json::Value;
 
 const SCOPES: &str = "chat:read chat:edit";
 
+/// Refresh tokens are single use, so tabs must not refresh at the same time.
+static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct Account {
     pub login: String,
     pub token: String,
@@ -67,6 +70,7 @@ async fn validate(http: &reqwest::Client, token: &str) -> Result<String, u16> {
 
 /// The saved account, refreshing the token if it has expired.
 pub async fn account(http: &reqwest::Client) -> Option<Account> {
+    let _guard = LOCK.lock().await;
     let saved = fs::read_to_string(path()?).ok()?;
     let mut lines = saved.lines();
     let (access, refresh) = (lines.next()?, lines.next()?);

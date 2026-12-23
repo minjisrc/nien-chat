@@ -27,7 +27,9 @@ struct Entry {
 }
 
 pub struct Emotes {
-    catalog: HashMap<String, Arc<str>>,
+    /// One catalog per room id; textures and budget are shared.
+    catalogs: HashMap<String, HashMap<String, Arc<str>>>,
+    room: Option<String>,
     cache: HashMap<Arc<str>, Entry>,
     pending: HashMap<Arc<str>, ()>,
     failed: HashMap<Arc<str>, Instant>,
@@ -48,7 +50,8 @@ impl Emotes {
     pub fn new(limit: usize, ctx: egui::Context) -> Self {
         let (tx, rx) = media::spawn(ctx);
         Self {
-            catalog: HashMap::new(),
+            catalogs: HashMap::new(),
+            room: None,
             cache: HashMap::new(),
             pending: HashMap::new(),
             failed: HashMap::new(),
@@ -81,7 +84,28 @@ impl Emotes {
             let url = format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/1.0");
             return Some(url.into());
         }
-        self.catalog.get(word).cloned()
+        self.catalogs.get(self.room.as_ref()?)?.get(word).cloned()
+    }
+
+    pub fn set_room(&mut self, room: Option<&str>) {
+        if self.room.as_deref() != room {
+            self.room = room.map(str::to_owned);
+            self.rebuild_names();
+        }
+    }
+
+    pub fn forget_room(&mut self, room: &str) {
+        self.catalogs.remove(room);
+    }
+
+    fn rebuild_names(&mut self) {
+        let catalog = self.room.as_ref().and_then(|r| self.catalogs.get(r));
+        self.names = catalog
+            .into_iter()
+            .flatten()
+            .map(|(n, u)| (n.to_lowercase(), n.clone(), u.clone()))
+            .collect();
+        self.names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
     pub fn width(&self, url: &str, height: f32) -> f32 {
@@ -92,15 +116,10 @@ impl Emotes {
         self.frame += 1;
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
-                Reply::Catalog(found) => {
-                    self.catalog.extend(found);
+                Reply::Catalog(room, found) => {
+                    self.catalogs.insert(room, found);
                     self.generation += 1;
-                    self.names = self
-                        .catalog
-                        .iter()
-                        .map(|(n, u)| (n.to_lowercase(), n.clone(), u.clone()))
-                        .collect();
-                    self.names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                    self.rebuild_names();
                 }
                 Reply::Image(url, result) => self.finish(ctx, url, result),
             }

@@ -5,6 +5,10 @@ pub struct ChatMessage {
     pub id: Box<str>,
     pub login: Box<str>,
     pub deleted: bool,
+    /// Mentions the logged-in user.
+    pub mention: bool,
+    /// Sent before this tab joined.
+    pub historical: bool,
     pub name: Box<str>,
     pub color: Option<[u8; 3]>,
     pub text: Box<str>,
@@ -54,7 +58,7 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
         })
         .collect();
 
-    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, name: name.into(), color, text: text.into(), emotes })
+    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, historical: false, name: name.into(), color, text: text.into(), emotes })
 }
 
 /// A moderation action that hides messages.
@@ -94,6 +98,14 @@ pub fn parse_deletion(line: &str) -> Option<Deletion> {
         }),
         _ => None,
     }
+}
+
+/// Whether `text` names `user`, with or without "@".
+pub fn mentions(text: &str, user: &str) -> bool {
+    text.split_whitespace().any(|w| {
+        w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .eq_ignore_ascii_case(user)
+    })
 }
 
 fn parse_color(v: &str) -> Option<[u8; 3]> {
@@ -138,6 +150,12 @@ mod tests {
         assert_eq!(&*m.name, "Ana");
         assert_eq!(m.color, Some([255, 0, 0]));
         assert_eq!(&*m.text, "hello :) world");
+    }
+
+    #[test]
+    fn detects_mentions() {
+        assert!(mentions("hi @Ana, ok?", "ana"));
+        assert!(!mentions("banana", "ana"));
     }
 
     #[test]
