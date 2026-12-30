@@ -7,6 +7,8 @@ pub struct ChatMessage {
     pub deleted: bool,
     /// Mentions the logged-in user.
     pub mention: bool,
+    /// Twitch GIFs: (placeholder text in the message, image URL).
+    pub gifs: Vec<(Box<str>, Box<str>)>,
     /// Subscription, raid or announcement notice.
     pub event: bool,
     /// Raw "badge-info" tag, such as "subscriber/14".
@@ -46,6 +48,7 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
 
     let mut name = prefix.split('!').next()?.to_string();
     let mut color = None;
+    let mut gif_tag = String::new();
     let mut badges = "";
     let (mut parent_name, mut parent_body) = (String::new(), String::new());
     let mut id = "";
@@ -56,6 +59,7 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
             Some(("display-name", v)) if !v.is_empty() => name = unescape(v),
             Some(("color", v)) => color = parse_color(v),
             Some(("emotes", v)) => ranges = v,
+            Some(("gifs", v)) => gif_tag = unescape(v),
             Some(("badges", v)) => badges = v,
             Some(("reply-parent-display-name", v)) => parent_name = unescape(v),
             Some(("reply-parent-msg-body", v)) => parent_body = unescape(v),
@@ -84,7 +88,7 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
     note_script(text);
     note_script(&name);
 
-    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, system: false, event: false, badge_info: tags.split(';').find_map(|t| t.strip_prefix("badge-info=")).unwrap_or("").into(), time: tags.split(';').find_map(|t| t.strip_prefix("tmi-sent-ts=").or_else(|| t.strip_prefix("rm-received-ts="))?.parse::<u64>().ok()).unwrap_or_else(now), bits: tags.split(';').any(|t| t.starts_with("bits=")), own: false, badges: badges.into(), reply: (!parent_name.is_empty()).then(|| preview(&parent_name, &parent_body)), historical: false, name: name.into(), color, text: text.into(), emotes })
+    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, gifs: parse_gifs(&gif_tag, text), system: false, event: false, badge_info: tags.split(';').find_map(|t| t.strip_prefix("badge-info=")).unwrap_or("").into(), time: tags.split(';').find_map(|t| t.strip_prefix("tmi-sent-ts=").or_else(|| t.strip_prefix("rm-received-ts="))?.parse::<u64>().ok()).unwrap_or_else(now), bits: tags.split(';').any(|t| t.starts_with("bits=")), own: false, badges: badges.into(), reply: (!parent_name.is_empty()).then(|| preview(&parent_name, &parent_body)), historical: false, name: name.into(), color, text: text.into(), emotes })
 }
 
 /// A moderation action that hides messages.
@@ -229,6 +233,38 @@ pub fn describe(deletion: &Deletion, tags: &str) -> String {
     }
 }
 
+/// Format: start-end|id|url, comma separated. URLs may contain commas themselves.
+fn parse_gifs(tag: &str, text: &str) -> Vec<(Box<str>, Box<str>)> {
+    let range = |part: &str| -> Option<(usize, usize)> {
+        let (a, b) = part.split_once('|')?.0.split_once('-')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    let mut entries: Vec<String> = Vec::new();
+    for part in tag.split(',') {
+        match entries.last_mut() {
+            Some(last) if range(part).is_none() => {
+                last.push(',');
+                last.push_str(part);
+            }
+            _ => entries.push(part.to_owned()),
+        }
+    }
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (start, end) = range(entry)?;
+            let url = entry.splitn(3, '|').nth(2)?;
+            // Only GIPHY over HTTPS, which is what Twitch sends.
+            let host = url.strip_prefix("https://")?.split('/').next()?;
+            if host != "giphy.com" && !host.ends_with(".giphy.com") {
+                return None;
+            }
+            let alt: String = text.chars().skip(start).take(end.checked_sub(start)? + 1).collect();
+            (!alt.is_empty()).then(|| (alt.into(), format!("{url}#gif").into()))
+        })
+        .collect()
+}
+
 fn parse_color(v: &str) -> Option<[u8; 3]> {
     let hex = v.strip_prefix('#')?;
     if hex.len() != 6 {
@@ -271,6 +307,16 @@ mod tests {
         assert_eq!(&*m.name, "Ana");
         assert_eq!(m.color, Some([255, 0, 0]));
         assert_eq!(&*m.text, "hello :) world");
+    }
+
+    #[test]
+    fn parses_gifs() {
+        let m = parse_privmsg(
+            "@gifs=0-8|abc|https://media.giphy.com/a,b.gif :a!a@a PRIVMSG #x :[Hi GIF!]",
+        )
+        .unwrap();
+        assert_eq!(&*m.gifs[0].0, "[Hi GIF!]");
+        assert_eq!(&*m.gifs[0].1, "https://media.giphy.com/a,b.gif#gif");
     }
 
     #[test]

@@ -491,7 +491,7 @@ fn prune_cache() {
 /// GIFs from chat links are stored at most 256×128.
 fn shrink(image: RgbaImage) -> RgbaImage {
     let (w, h) = image.dimensions();
-    let scale = (256.0 / w as f32).min(128.0 / h as f32);
+    let scale = (200.0 / w as f32).min(100.0 / h as f32);
     if scale >= 1.0 {
         return image;
     }

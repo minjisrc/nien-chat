@@ -237,7 +237,7 @@ impl Settings {
                 changed |= ui.text_edit_singleline(&mut self.highlights).changed();
                 ui.label("Ignored users (separated by commas)");
                 changed |= ui.text_edit_singleline(&mut self.ignored).changed();
-                changed |= ui.checkbox(&mut self.gifs, "Show GIF links (Giphy, Tenor, Imgur)").changed();
+                changed |= ui.checkbox(&mut self.gifs, "Show GIFs").changed();
                 changed |= ui.checkbox(&mut self.vim, "Vim keys").on_hover_text("Esc leaves the box: j k d u g G h l i").changed();
             }
             _ => {

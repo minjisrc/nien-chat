@@ -193,7 +193,21 @@ fn layout(ui: &egui::Ui, msg: &ChatMessage, width: f32, emotes: &Emotes, style: 
     }
     // Zero-width emotes are drawn over the previous one, on top of everything.
     let mut base: Option<(egui::Pos2, f32)> = None;
-    for word in msg.text.split_whitespace() {
+    // Each GIF placeholder becomes a marker word.
+    let mut body = msg.text.to_string();
+    if style.gifs && !msg.deleted {
+        for (n, (alt, _)) in msg.gifs.iter().enumerate() {
+            body = body.replacen(&**alt, &format!(" \u{2}{n} "), 1);
+        }
+    }
+    for word in body.split_whitespace() {
+        if let Some((_, url)) = word.strip_prefix('\u{2}').and_then(|n| msg.gifs.get(n.parse::<usize>().ok()?)) {
+            let url: Arc<str> = url.as_ref().into();
+            let w = emotes.width(&url, GIF).min(width);
+            place(Item::Gif(url, w), egui::vec2(w, GIF));
+            base = None;
+            continue;
+        }
         if let Some(url) = gif_link(word).filter(|_| style.gifs && !msg.deleted) {
             let w = emotes.width(&url, GIF).min(width);
             place(Item::Gif(url, w), egui::vec2(w, GIF));

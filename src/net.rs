@@ -225,6 +225,10 @@ pub fn spawn(
                 .build()
                 .expect("failed to create the HTTP client");
             let net = Net { inbox, ctx, http, limit };
+            if std::env::var_os("TWITCH_CHAT_DEMO").is_some() {
+                demo(&net, &channel);
+                std::future::pending::<()>().await;
+            }
             let mut delay = 1;
             let mut history = History::default();
             loop {
@@ -546,4 +550,35 @@ async fn subscription(http: &reqwest::Client, login: &str, channel: &str) -> Opt
     } else {
         String::new()
     })
+}
+
+/// Invented chat for screenshots: no connection and no real names.
+fn demo(net: &Net, channel: &str) {
+    net.update(|i| {
+        i.status = "connected".into();
+        // Room 0 does not exist, so only global emotes load.
+        i.room_id = Some("0".into());
+        i.user = Some("you".into());
+    });
+    let lines = [
+        ("mira_dev", "#F38BA8", "the new build feels so light EZ"),
+        ("oktober", "#A6E3A1", "chat is flying and memory stays flat"),
+        ("luna_w", "#89B4FA", "that transition was clean"),
+        ("tobi", "#F9E2AF", "@you did you see that?"),
+        ("kestrel", "#94E2D5", "GG everyone EZ"),
+        ("noor", "#FAB387", "first time here, hi!"),
+        ("mira_dev", "#F38BA8", "looks great to me EZ"),
+        ("pax", "#CBA6F7", "what theme is this?"),
+        ("luna_w", "#89B4FA", "catppuccin, I think"),
+        ("tobi", "#F9E2AF", "hydrate reminder"),
+        ("oktober", "#A6E3A1", "one more round?"),
+    ];
+    net.push(irc::status(format!("Connected. You joined #{channel}.")));
+    for (n, (name, color, text)) in lines.iter().enumerate() {
+        let line = format!("@color={color};display-name={name};id=demo{n} :{name}!x PRIVMSG #{channel} :{text}");
+        if let Some(mut msg) = irc::parse_privmsg(&line) {
+            msg.mention = text.starts_with("@you");
+            net.push(msg);
+        }
+    }
 }
