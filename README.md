@@ -112,3 +112,7 @@ Early version, Linux only. Bug reports and ideas are welcome.
 ---
 
 *nien-chat is an independent project. It is not affiliated with or endorsed by Twitch.*
+
+## License
+
+[MIT](LICENSE)
