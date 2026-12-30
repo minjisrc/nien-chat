@@ -8,8 +8,16 @@ use eframe::egui;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::emotes::Emotes;
-use crate::net::{lock, Command, Inbox};
+use crate::net::{lock, Action, Command, Inbox};
 use crate::scrollback::Scrollback;
+
+pub enum Request {
+    Join(String),
+    Close,
+    ClearLocal,
+}
+
+const HELP: &str = "/me text · /join channel · /close · /clearlocal · /ban user [reason] · /timeout user [seconds] [reason] · /unban user · /clear";
 
 /// Send times, shared by all tabs: the rate limit is per account.
 static SENT: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
@@ -36,11 +44,27 @@ pub struct Composer {
     completion: Option<Completion>,
     /// Focus the input and move the cursor to the end on the next frame.
     refocus: bool,
+    pub picker_open: bool,
+    pub icon: String,
+    /// Sent messages, recalled with the up arrow.
+    pub history: Vec<String>,
+    pub cursor: usize,
+    pub toggle_picker: bool,
+    /// Highlighted entry of the "@" list.
+    mention: usize,
+    /// A command the app itself has to carry out.
+    pub request: Option<Request>,
+    /// Height used in the last frame.
+    measured: f32,
     /// Message being replied to: (id, preview).
     reply: Option<(Box<str>, Box<str>)>,
 }
 
 impl Composer {
+    pub fn with_history(history: Vec<String>) -> Self {
+        Self { cursor: history.len(), history, ..Default::default() }
+    }
+
     pub fn focus(&mut self) {
         self.refocus = true;
     }
@@ -75,8 +99,7 @@ impl Composer {
 
     /// Space to reserve under the chat.
     pub fn height(&self) -> f32 {
-        let base = if self.suggesting() { 88.0 } else { 56.0 };
-        base + if self.reply.is_some() { 22.0 } else { 0.0 }
+        self.measured.max(24.0) + 6.0
     }
 
     /// Completes ":emote" or a user name; repeated calls cycle through the matches.
@@ -98,8 +121,11 @@ impl Composer {
                 if colon {
                     matches = emote_matches(emotes, &query).map(|(n, _)| n).collect();
                 } else {
-                    // Most recent chatters first.
-                    for line in chat.lines.iter().rev() {
+                    if !mention {
+                        matches = emote_matches(emotes, &query).map(|(n, _)| n).collect();
+                    }
+                    // Then the most recent chatters.
+                    for line in chat.lines.iter().rev().filter(|l| !l.msg.login.is_empty()) {
                         let msg = &line.msg;
                         let name: &str = if msg.name.is_ascii() { &msg.name } else { &msg.login };
                         if name.to_lowercase().starts_with(&query) {
@@ -156,7 +182,8 @@ impl Composer {
         let mut chosen = None;
         ui.horizontal(|ui| {
             for (name, url) in &list {
-                let (area, _) = ui.allocate_exact_size(egui::Vec2::splat(24.0), egui::Sense::hover());
+                let size = egui::vec2(emotes.width(url, 24.0), 24.0);
+                let (area, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                 emotes.paint(ui, url, area);
                 if ui.selectable_label(current.as_ref() == Some(name), name).clicked() {
                     chosen = Some(name.clone());
@@ -175,30 +202,85 @@ impl Composer {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>,
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        inbox: &Mutex<Inbox>,
+        commands: &UnboundedSender<Command>,
         emotes: &mut Emotes,
         chat: &Scrollback,
     ) {
-        let (user, device, notice) = {
-            let i = lock(inbox);
-            (i.user.clone(), i.device.clone(), i.notice.clone())
-        };
-        if !notice.is_empty() {
-            ui.label(&notice);
+        let top = ui.cursor().top();
+        self.body(ui, inbox, commands, emotes, chat);
+        let measured = ui.cursor().top() - top;
+        if (measured - self.measured).abs() > 0.5 {
+            self.measured = measured;
+            ui.ctx().request_repaint();
         }
-        if let Some((url, code)) = device {
-            ui.horizontal(|ui| {
-                ui.label(format!("Code: {code}"));
-                if !url.is_empty() && ui.button("Copy activation link").clicked() {
-                    ui.ctx().copy_text(url);
+    }
+
+    /// Recent chatters matching the "@..." being typed, newest first.
+    fn mentions(&self, chat: &Scrollback) -> Vec<String> {
+        let Some(query) = self.last_word().1.strip_prefix('@') else { return Vec::new() };
+        let query = query.to_lowercase();
+        let mut found: Vec<String> = Vec::new();
+        for line in chat.lines.iter().rev().filter(|l| !l.msg.login.is_empty()) {
+            let msg = &line.msg;
+            let name: &str = if msg.name.is_ascii() { &msg.name } else { &msg.login };
+            if name.to_lowercase().starts_with(&query) && !found.iter().any(|f| f == name) {
+                found.push(name.to_owned());
+                if found.len() == 8 {
+                    break;
                 }
-            });
+            }
+        }
+        found
+    }
+
+    fn insert_mention(&mut self, name: &str) {
+        let start = self.last_word().0;
+        self.draft.truncate(start);
+        self.draft.push_str(&format!("@{name} "));
+        self.mention = 0;
+        self.refocus = true;
+    }
+
+    fn picker_button(&mut self, ui: &mut egui::Ui, emotes: &mut Emotes) {
+        if !self.icon.is_empty() {
+            let url: Arc<str> = self.icon.as_str().into();
+            let size = egui::vec2(emotes.width(&url, 24.0).min(40.0), 24.0);
+            let (area, response) = ui.allocate_exact_size(size, egui::Sense::click());
+            emotes.paint(ui, &url, area);
+            if response.on_hover_text("Emote picker (Ctrl+E)").clicked() {
+                self.toggle_picker = true;
+            }
             return;
         }
+        let button = ui.selectable_label(self.picker_open, "😀");
+        if button.on_hover_text("Emote picker (Ctrl+E)").clicked() {
+            self.toggle_picker = true;
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>,
+        emotes: &mut Emotes,
+        chat: &Scrollback,
+    ) {
+        let (user, notice) = {
+            let i = lock(inbox);
+            (i.user.clone(), i.notice.clone())
+        };
+        // The command list goes away once the box is emptied.
+        if self.draft.is_empty() && notice == HELP {
+            lock(inbox).notice.clear();
+        } else if !notice.is_empty() {
+            ui.label(&notice);
+        }
         let Some(user) = user else {
-            if ui.button("Log in with Twitch").clicked() {
-                let _ = commands.send(Command::Login);
-            }
+            ui.horizontal(|ui| {
+                self.picker_button(ui, emotes);
+                ui.weak("Log in from Settings (⚙) to chat.");
+            });
             return;
         };
 
@@ -213,9 +295,56 @@ impl Composer {
             }
         }
         self.suggestions(ui, emotes);
+        let users = self.mentions(chat);
+        self.mention = self.mention.min(users.len().saturating_sub(1));
+        for (n, name) in users.iter().enumerate() {
+            if ui.selectable_label(n == self.mention, format!("@{name}")).clicked() {
+                self.insert_mention(name);
+            }
+        }
+        // Keys for the list are taken before history and Tab completion.
+        if !users.is_empty() && ui.memory(|m| m.has_focus(egui::Id::new("composer"))) {
+            let (up, down, tab) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+                )
+            });
+            if up {
+                self.mention = self.mention.saturating_sub(1);
+            }
+            if down {
+                self.mention = (self.mention + 1).min(users.len() - 1);
+            }
+            if tab {
+                self.insert_mention(&users[self.mention]);
+            }
+        }
         ui.horizontal(|ui| {
-            if ui.button("Log out").clicked() {
-                let _ = commands.send(Command::Logout);
+            let badges = lock(inbox).badges.clone();
+            for badge in badges.split(',') {
+                let role = badge.split('/').next().unwrap_or("");
+                if !["broadcaster", "moderator", "vip", "subscriber", "founder"].contains(&role) {
+                    continue;
+                }
+                if let Some(url) = emotes.badge_url(badge) {
+                    let (area, response) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                    emotes.paint(ui, &url, area);
+                    response.on_hover_text(format!("Your role: {role}"));
+                } else {
+                    ui.weak(role);
+                }
+            }
+            if ui.memory(|m| m.has_focus(egui::Id::new("composer"))) {
+                let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                let down = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                if (up || down) && !self.history.is_empty() {
+                    self.cursor = if up { self.cursor.saturating_sub(1) } else { self.cursor + 1 };
+                    self.cursor = self.cursor.min(self.history.len());
+                    self.draft = self.history.get(self.cursor).cloned().unwrap_or_default();
+                    self.refocus = true;
+                }
             }
             // Tab must be handled before the text field sees it.
             let id = egui::Id::new("composer");
@@ -238,24 +367,92 @@ impl Composer {
                     })
                 });
             }
-            let input = egui::TextEdit::singleline(&mut self.draft)
-                .id(id)
-                .lock_focus(true)
-                .char_limit(500)
-                .desired_width(f32::INFINITY)
-                .hint_text(format!("Send a message as {user}"));
-            let response = ui.add(input);
+            // Ctrl+Enter sends and keeps the text. Key auto-repeat is ignored.
+            if ui.memory(|m| m.has_focus(id)) {
+                let repeated = ui.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key { key: egui::Key::Enter, repeat: true, .. })
+                    })
+                });
+                let send = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+                if send && !repeated {
+                    self.submit(inbox, commands, true);
+                }
+            }
+            crate::irc::note_script(&self.draft);
+            let boxed = egui::Frame::NONE
+                .fill(ui.visuals().extreme_bg_color)
+                .corner_radius(10)
+                .inner_margin(egui::Margin::symmetric(12, 10));
+            let response = boxed
+                .show(ui, |ui| {
+                    let size = egui::vec2(ui.available_width(), 24.0);
+                    let layout = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(size, layout, |ui| {
+                        self.picker_button(ui, emotes);
+                        let input = egui::TextEdit::singleline(&mut self.draft)
+                            .id(id)
+                            .lock_focus(true)
+                            .char_limit(500)
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(format!("Send a message as {user}"));
+                        ui.add(input)
+                    })
+                    .inner
+                })
+                .inner;
             if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                self.submit(inbox, commands);
+                self.submit(inbox, commands, false);
                 response.request_focus();
             }
         });
     }
 
-    fn submit(&mut self, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>) {
+    /// Returns what to tell the user.
+    fn command(&mut self, text: &str, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>) -> String {
+        let mut words = text.split_whitespace();
+        let name = words.next().unwrap_or("");
+        let user = words.next().unwrap_or("").trim_start_matches(['@', '#']).to_ascii_lowercase();
+        let rest: Vec<&str> = words.collect();
+        let action = match name {
+            "/clear" => Some(Action::Clear),
+            "/ban" if !user.is_empty() => Some(Action::Ban { user: user.clone(), seconds: None, reason: rest.join(" ") }),
+            "/timeout" if !user.is_empty() => {
+                let seconds = rest.first().and_then(|s| s.parse::<u64>().ok());
+                let reason = rest.iter().skip(usize::from(seconds.is_some())).copied().collect::<Vec<_>>().join(" ");
+                Some(Action::Ban { user: user.clone(), seconds: Some(seconds.unwrap_or(600)), reason })
+            }
+            "/unban" | "/untimeout" if !user.is_empty() => Some(Action::Unban(user.clone())),
+            _ => None,
+        };
+        let request = match name {
+            "/join" if !user.is_empty() => Some(Request::Join(user)),
+            "/close" => Some(Request::Close),
+            "/clearlocal" => Some(Request::ClearLocal),
+            _ => None,
+        };
+        if let Some(action) = action {
+            let Some(room) = lock(inbox).room_id.clone() else { return "Not connected yet.".into() };
+            let _ = commands.send(Command::Moderate { room, action });
+        } else if request.is_some() {
+            self.request = request;
+        } else {
+            return HELP.into();
+        }
+        self.draft.clear();
+        String::new()
+    }
+
+    fn submit(&mut self, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>, keep: bool) {
         // Line breaks would let a paste inject extra IRC commands.
         let text = self.draft.replace(['\r', '\n'], " ").trim().to_owned();
         if text.is_empty() {
+            return;
+        }
+        if (text.starts_with('/') && !text.starts_with("/me ")) || text.starts_with('.') {
+            let notice = self.command(&text, inbox, commands);
+            lock(inbox).notice = notice;
             return;
         }
         let window = Duration::from_secs(30);
@@ -263,16 +460,48 @@ impl Composer {
         while sent.front().is_some_and(|t| t.elapsed() > window) {
             sent.pop_front();
         }
-        let problem = if (text.starts_with('/') && !text.starts_with("/me ")) || text.starts_with('.') {
-            "Only the /me command is supported."
-        } else if sent.len() >= 20 {
+        let problem = if sent.len() >= 20 {
             "Too fast: wait a few seconds."
         } else {
             sent.push_back(Instant::now());
-            let _ = commands.send(Command::Send { text, reply: self.reply.take() });
-            self.draft.clear();
+            self.history.push(text.clone());
+            if self.history.len() > 50 {
+                self.history.remove(0);
+            }
+            self.cursor = self.history.len();
+            let _ = commands.send(Command::Send { text, reply: self.reply.clone() });
+            if !keep {
+                self.draft.clear();
+                self.reply = None;
+            }
             ""
         };
         lock(inbox).notice = problem.into();
+    }
+}
+
+/// Login controls, shown inside the settings panel.
+pub fn account(ui: &mut egui::Ui, inbox: &Mutex<Inbox>, commands: &UnboundedSender<Command>) {
+    let (user, device, notice) = {
+        let i = lock(inbox);
+        (i.user.clone(), i.device.clone(), i.notice.clone())
+    };
+    ui.horizontal(|ui| {
+        if let Some((url, code)) = device {
+            ui.label(format!("Code: {code}"));
+            if !url.is_empty() && ui.button("Copy activation link").clicked() {
+                ui.ctx().copy_text(url);
+            }
+        } else if let Some(user) = user {
+            ui.label(format!("Logged in as {user}"));
+            if ui.button("Log out").clicked() {
+                let _ = commands.send(Command::Logout);
+            }
+        } else if ui.button("Log in with Twitch").clicked() {
+            let _ = commands.send(Command::Login);
+        }
+    });
+    if !notice.is_empty() {
+        ui.label(notice);
     }
 }

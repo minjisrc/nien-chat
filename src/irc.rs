@@ -7,6 +7,18 @@ pub struct ChatMessage {
     pub deleted: bool,
     /// Mentions the logged-in user.
     pub mention: bool,
+    /// Subscription, raid or announcement notice.
+    pub event: bool,
+    /// Raw "badge-info" tag, such as "subscriber/14".
+    pub badge_info: Box<str>,
+    /// Sent at, in Unix milliseconds (0 if unknown).
+    pub time: u64,
+    /// A notice from Twitch, not something a user typed.
+    pub system: bool,
+    /// The message carries bits.
+    pub bits: bool,
+    /// Sent from this app (Twitch gives no emote positions for these).
+    pub own: bool,
     /// Raw "badges" tag: "set/version,set/version".
     pub badges: Box<str>,
     /// Preview of the message this one replies to.
@@ -28,7 +40,9 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
     };
     let (prefix, rest) = rest.strip_prefix(':')?.split_once(' ')?;
     let rest = rest.strip_prefix("PRIVMSG ")?;
-    let (_channel, text) = rest.split_once(" :")?;
+    // The ":" is optional in IRC when the text is a single word.
+    let (_channel, text) = rest.split_once(' ')?;
+    let text = text.strip_prefix(':').unwrap_or(text);
 
     let mut name = prefix.split('!').next()?.to_string();
     let mut color = None;
@@ -67,7 +81,10 @@ pub fn parse_privmsg(line: &str) -> Option<ChatMessage> {
         })
         .collect();
 
-    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, badges: badges.into(), reply: (!parent_name.is_empty()).then(|| preview(&parent_name, &parent_body)), historical: false, name: name.into(), color, text: text.into(), emotes })
+    note_script(text);
+    note_script(&name);
+
+    Some(ChatMessage { id: id.into(), login: login.into(), deleted: false, mention: false, system: false, event: false, badge_info: tags.split(';').find_map(|t| t.strip_prefix("badge-info=")).unwrap_or("").into(), time: tags.split(';').find_map(|t| t.strip_prefix("tmi-sent-ts=").or_else(|| t.strip_prefix("rm-received-ts="))?.parse::<u64>().ok()).unwrap_or_else(now), bits: tags.split(';').any(|t| t.starts_with("bits=")), own: false, badges: badges.into(), reply: (!parent_name.is_empty()).then(|| preview(&parent_name, &parent_body)), historical: false, name: name.into(), color, text: text.into(), emotes })
 }
 
 /// A moderation action that hides messages.
@@ -121,6 +138,95 @@ pub fn preview(name: &str, body: &str) -> Box<str> {
     let short: String = body.chars().take(60).collect();
     let dots = if short.len() < body.len() { "..." } else { "" };
     format!("{name}: {short}{dots}").into()
+}
+
+/// Set once Chinese, Japanese or Korean text shows up.
+pub static NEEDS_CJK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn note_script(text: &str) {
+    let cjk = |c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{2E80}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}');
+    if text.chars().any(cjk) {
+        NEEDS_CJK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn local(ms: u64) -> libc::tm {
+    let seconds = (ms / 1000) as libc::time_t;
+    // SAFETY: both pointers are valid for the duration of the call.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut tm);
+        tm
+    }
+}
+
+pub fn clock(ms: u64, twelve: bool) -> String {
+    let t = local(ms);
+    if twelve {
+        let half = if t.tm_hour < 12 { "AM" } else { "PM" };
+        return format!("{}:{:02} {half}", (t.tm_hour + 11) % 12 + 1, t.tm_min);
+    }
+    format!("{:02}:{:02}", t.tm_hour, t.tm_min)
+}
+
+/// The line shown at the top of a chat.
+pub fn today() -> ChatMessage {
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let t = local(now());
+    let text = format!("{}, {} {} {}", DAYS[t.tm_wday as usize % 7], t.tm_mday, MONTHS[t.tm_mon as usize % 12], t.tm_year + 1900);
+    ChatMessage { name: "".into(), time: 0, ..system(text) }
+}
+
+/// Connection notices: never counted as new messages or mentions.
+pub fn status(text: String) -> ChatMessage {
+    ChatMessage { historical: true, ..system(text) }
+}
+
+pub fn system(text: String) -> ChatMessage {
+    ChatMessage {
+        name: "Twitch".into(),
+        color: Some([145, 70, 255]),
+        text: text.into(),
+        system: true,
+        time: now(),
+        ..Default::default()
+    }
+}
+
+/// Subscriptions, gifts, raids and announcements.
+pub fn parse_usernotice(line: &str) -> Option<ChatMessage> {
+    let (tags, rest) = line.strip_prefix('@')?.split_once(' ')?;
+    let rest = rest.strip_prefix(":tmi.twitch.tv USERNOTICE ")?;
+    let tag = |key: &str| tags.split(';').find_map(|t| t.strip_prefix(key)).map(unescape);
+    let mut text = tag("system-msg=").unwrap_or_default();
+    if let Some((_, said)) = rest.split_once(" :") {
+        if text.is_empty() {
+            let who = tag("display-name=").unwrap_or_default();
+            text = format!("Announcement from {who}");
+        }
+        text = format!("{text}: {said}");
+    }
+    (!text.is_empty()).then(|| ChatMessage { event: true, ..system(text) })
+}
+
+/// Human-readable line for a moderation action.
+pub fn describe(deletion: &Deletion, tags: &str) -> String {
+    let tag = |key: &str| tags.trim_start_matches('@').split(';').find_map(|t| t.strip_prefix(key));
+    match deletion {
+        Deletion::User(login) => match tag("ban-duration=") {
+            Some(seconds) => format!("{login} was timed out for {seconds} s."),
+            None => format!("{login} was banned."),
+        },
+        Deletion::Message(_) => {
+            format!("A message from {} was deleted.", tag("login=").unwrap_or("a user"))
+        }
+        Deletion::All => "The chat was cleared by a moderator.".into(),
+    }
 }
 
 fn parse_color(v: &str) -> Option<[u8; 3]> {

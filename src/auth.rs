@@ -4,7 +4,7 @@ use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf, time::Dura
 
 use serde_json::Value;
 
-const SCOPES: &str = "chat:read chat:edit";
+const SCOPES: &str = "chat:read chat:edit user:read:emotes moderator:read:followers moderator:read:chatters moderator:manage:banned_users moderator:manage:chat_messages";
 
 /// Refresh tokens are single use, so tabs must not refresh at the same time.
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -12,13 +12,14 @@ static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub struct Account {
     pub login: String,
     pub token: String,
+    pub user_id: String,
 }
 
 fn client_id() -> Option<String> {
     std::env::var("TWITCH_CLIENT_ID").ok().filter(|v| !v.is_empty())
 }
 
-fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
@@ -52,8 +53,8 @@ async fn post(http: &reqwest::Client, url: &str, form: &[(&str, &str)]) -> Optio
     Some((status, serde_json::from_slice(&body).ok()?))
 }
 
-/// Returns the login name, or the HTTP status (0 on network errors).
-async fn validate(http: &reqwest::Client, token: &str) -> Result<String, u16> {
+/// Returns (login, user id), or the HTTP status (0 on network errors).
+async fn validate(http: &reqwest::Client, token: &str) -> Result<(String, String), u16> {
     let response = http
         .get("https://id.twitch.tv/oauth2/validate")
         .header("Authorization", format!("OAuth {token}"))
@@ -65,7 +66,10 @@ async fn validate(http: &reqwest::Client, token: &str) -> Result<String, u16> {
     }
     let body = response.bytes().await.map_err(|_| 0u16)?;
     let reply: Value = serde_json::from_slice(&body).map_err(|_| 0u16)?;
-    reply["login"].as_str().map(str::to_owned).ok_or(0)
+    match (reply["login"].as_str(), reply["user_id"].as_str()) {
+        (Some(login), Some(id)) => Ok((login.to_owned(), id.to_owned())),
+        _ => Err(0),
+    }
 }
 
 /// The saved account, refreshing the token if it has expired.
@@ -75,7 +79,7 @@ pub async fn account(http: &reqwest::Client) -> Option<Account> {
     let mut lines = saved.lines();
     let (access, refresh) = (lines.next()?, lines.next()?);
     match validate(http, access).await {
-        Ok(login) => Some(Account { login, token: access.to_owned() }),
+        Ok((login, user_id)) => Some(Account { login, user_id, token: access.to_owned() }),
         Err(401) => {
             let id = client_id()?;
             let form = [("client_id", id.as_str()), ("grant_type", "refresh_token"), ("refresh_token", refresh)];
@@ -85,8 +89,8 @@ pub async fn account(http: &reqwest::Client) -> Option<Account> {
             // Refresh tokens are single use: save the new one right away.
             save(&reply)?;
             let token = reply["access_token"].as_str()?.to_owned();
-            let login = validate(http, &token).await.ok()?;
-            Some(Account { login, token })
+            let (login, user_id) = validate(http, &token).await.ok()?;
+            Some(Account { login, user_id, token })
         }
         Err(_) => None,
     }

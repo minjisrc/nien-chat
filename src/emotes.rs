@@ -14,7 +14,7 @@ const MAX_IN_FLIGHT: usize = 6;
 
 /// Reservation by kind: a thumbnail never exceeds 512x256 RGBA.
 fn reservation(key: &str) -> usize {
-    if key.ends_with(STILL) { 512 * 256 * 4 } else { MAX_DECODED }
+    if key.ends_with(STILL) { 512 * 256 * 4 } else { MAX_DECODED / 8 }
 }
 
 struct Entry {
@@ -22,6 +22,7 @@ struct Entry {
     total: Duration,
     bytes: usize,
     last_used: u64,
+    seen: Instant,
     /// Has been painted in chat (not just in the picker).
     in_chat: bool,
 }
@@ -38,10 +39,13 @@ pub struct Emotes {
     used: usize,
     limit: usize,
     frame: u64,
+    swept: Instant,
     picker_open: bool,
     /// (lowercase name, name, url), sorted.
     pub names: Vec<(String, String, Arc<str>)>,
     pub generation: u64,
+    /// Live emote changes to announce: (room, text).
+    pub events: Vec<(String, String)>,
     tx: UnboundedSender<Request>,
     rx: mpsc::Receiver<Reply>,
 }
@@ -59,9 +63,11 @@ impl Emotes {
             used: 0,
             limit,
             frame: 0,
+            swept: Instant::now(),
             picker_open: false,
             names: Vec::new(),
             generation: 0,
+            events: Vec::new(),
             tx,
             rx,
         }
@@ -84,7 +90,9 @@ impl Emotes {
             let url = format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/dark/1.0");
             return Some(url.into());
         }
-        self.catalogs.get(self.room.as_ref()?)?.get(word).cloned()
+        let url = self.catalogs.get(self.room.as_ref()?)?.get(word)?;
+        // In other people's messages, Twitch emotes come only from their tags.
+        (msg.own || !url.contains("static-cdn.jtvnw.net")).then(|| url.clone())
     }
 
     pub fn set_room(&mut self, room: Option<&str>) {
@@ -96,6 +104,7 @@ impl Emotes {
 
     pub fn forget_room(&mut self, room: &str) {
         self.catalogs.remove(room);
+        let _ = self.tx.send(Request::Forget(room.to_owned()));
     }
 
     fn rebuild_names(&mut self) {
@@ -109,17 +118,39 @@ impl Emotes {
         self.names.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
 
+    /// Splits a word like "Cheer100" into its animated image and amount.
+    pub fn cheer(&self, word: &str) -> Option<(Arc<str>, u32)> {
+        let digits = word.find(|c: char| c.is_ascii_digit())?;
+        let (prefix, amount) = word.split_at(digits);
+        let amount: u32 = amount.parse().ok()?;
+        let catalog = self.catalogs.get(self.room.as_ref()?)?;
+        let prefix = prefix.to_lowercase();
+        let url = [100_000, 10_000, 5000, 1000, 100, 1]
+            .into_iter()
+            .filter(|&tier| tier <= amount)
+            .find_map(|tier| catalog.get(&format!("\u{1}cheer:{prefix}:{tier}")))?;
+        Some((url.clone(), amount))
+    }
+
     pub fn badge_url(&self, key: &str) -> Option<Arc<str>> {
         let catalog = self.catalogs.get(self.room.as_ref()?)?;
         catalog.get(&format!("\u{1}{key}")).cloned()
     }
 
+    /// Pixel size of the downloaded image.
+    pub fn size(&self, url: &str) -> Option<[usize; 2]> {
+        Some(self.cache.get(url)?.frames.first()?.0.size())
+    }
+
     pub fn width(&self, url: &str, height: f32) -> f32 {
-        height * self.aspect.get(url).copied().unwrap_or(1.0)
+        let declared = || url.split("#ar=").nth(1)?.split('#').next()?.parse::<f32>().ok();
+        let ratio = self.aspect.get(url).copied().or_else(declared).unwrap_or(1.0_f32);
+        height * ratio.clamp(0.25, 10.0)
     }
 
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
         self.frame += 1;
+        self.drop_idle();
         while let Ok(reply) = self.rx.try_recv() {
             match reply {
                 Reply::Catalog(room, found) => {
@@ -127,7 +158,54 @@ impl Emotes {
                     self.generation += 1;
                     self.rebuild_names();
                 }
+                Reply::Update(room, removed, added) => {
+                    if let Some(catalog) = self.catalogs.get_mut(&room) {
+                        // A name in both lists was only modified: not announced.
+                        for name in &removed {
+                            if catalog.contains_key(name) && !added.iter().any(|a| &a.0 == name) {
+                                self.events.push((room.clone(), format!("Removed emote: {name}")));
+                            }
+                        }
+                        for (name, _) in &added {
+                            if !removed.contains(name) {
+                                self.events.push((room.clone(), format!("Added emote: {name}")));
+                            }
+                        }
+                        for name in removed {
+                            if catalog.get(&name).is_some_and(|u| u.contains("cdn.7tv.app")) {
+                                catalog.remove(&name);
+                            }
+                        }
+                        catalog.extend(added);
+                        self.generation += 1;
+                        self.rebuild_names();
+                    }
+                }
                 Reply::Image(url, result) => self.finish(ctx, url, result),
+            }
+        }
+    }
+
+    /// Frees textures that have not been on screen for a while.
+    fn drop_idle(&mut self) {
+        if self.swept.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.swept = Instant::now();
+        let before = self.used;
+        let used = &mut self.used;
+        self.cache.retain(|_, e| {
+            let keep = e.seen.elapsed() < Duration::from_secs(30);
+            if !keep {
+                *used -= e.bytes;
+            }
+            keep
+        });
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if self.used < before {
+            // Return free heap pages to the system.
+            unsafe {
+                libc::malloc_trim(0);
             }
         }
     }
@@ -140,11 +218,13 @@ impl Emotes {
             return;
         }
         let Some(decoded) = result.filter(|f| !f.is_empty()) else {
-            self.failed.insert(url, Instant::now());
+            // A rejected HD version would be rejected again: do not retry soon.
+            let wait = if url.ends_with("#hd") { 86_400 } else { 0 };
+            self.failed.insert(url, Instant::now() + Duration::from_secs(wait));
             return;
         };
         let (w, h) = decoded[0].0.dimensions();
-        let aspect = (w as f32 / h.max(1) as f32).clamp(0.5, 4.0);
+        let aspect = (w as f32 / h.max(1) as f32).clamp(0.25, 10.0);
         if (self.aspect.insert(url.clone(), aspect).unwrap_or(1.0) - aspect).abs() > 0.01
             && !url.ends_with(STILL)
         {
@@ -161,8 +241,13 @@ impl Emotes {
                 (ctx.load_texture(&*url, color, TextureOptions::LINEAR), delay)
             })
             .collect();
+        // The reservation is an estimate: make room for the real size.
+        if !self.make_room(bytes) {
+            self.failed.insert(url, Instant::now() - Duration::from_secs(3));
+            return;
+        }
         self.used += bytes;
-        self.cache.insert(url, Entry { frames, total, bytes, last_used: self.frame, in_chat: false });
+        self.cache.insert(url, Entry { frames, total, bytes, last_used: self.frame, seen: Instant::now(), in_chat: false });
     }
 
     /// Evicts the least recently used until it fits, never what is visible.
@@ -203,6 +288,16 @@ impl Emotes {
 
     /// Paints a chat emote; requests it if missing.
     pub fn paint(&mut self, ui: &egui::Ui, url: &Arc<str>, area: Rect) {
+        // Large emotes use a sharper image; the small one shows meanwhile.
+        if let Some(hd) = hd_url(url, area.height() * ui.ctx().pixels_per_point()) {
+            if self.draw(ui, &hd, area) {
+                if let Some(entry) = self.cache.get_mut(&hd) {
+                    entry.in_chat = true;
+                }
+                return;
+            }
+            self.request(&hd);
+        }
         if self.draw(ui, url, area) {
             if let Some(entry) = self.cache.get_mut(url) {
                 entry.in_chat = true;
@@ -219,6 +314,7 @@ impl Emotes {
             return false;
         };
         entry.last_used = self.frame;
+        entry.seen = Instant::now();
         let total = entry.total.as_millis().max(1);
         let mut t = (ui.input(|i| i.time) * 1000.0) as u128 % total;
         let mut current = 0;
@@ -243,7 +339,7 @@ impl Emotes {
         let retry_later = self
             .failed
             .get(url)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
         if retry_later
             || self.cache.contains_key(url)
             || self.pending.contains_key(url)
@@ -257,6 +353,61 @@ impl Emotes {
             self.used += bytes;
             self.pending.insert(url.clone(), ());
         }
+    }
+}
+
+pub fn hd_url(url: &str, pixels: f32) -> Option<Arc<str>> {
+    if pixels <= 36.0 {
+        return None;
+    }
+    let big = pixels > 72.0;
+    let (path, tags) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let path = if path.contains("cdn.7tv.app") {
+        path.replace("/1x.", if big { "/4x." } else { "/2x." })
+    } else if path.contains("cdn.betterttv.net") {
+        path.replace("/1x.", if big { "/3x." } else { "/2x." })
+    } else if path.contains("static-cdn.jtvnw.net/emoticons") {
+        path.replace("/dark/1.0", if big { "/dark/3.0" } else { "/dark/2.0" })
+    } else if path.contains("frankerfacez.com/emote") {
+        let size = if big { "4" } else { "2" };
+        match (path.strip_suffix("/1"), path.strip_suffix("/1.webp")) {
+            (Some(base), _) => format!("{base}/{size}"),
+            (_, Some(base)) => format!("{base}/{size}.webp"),
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some(format!("{path}{tags}#hd").into())
+}
+
+/// The emote's web page, or the image itself for Twitch, which has none.
+fn page_url(url: &str) -> (bool, String) {
+    let path = url.split('#').next().unwrap_or(url);
+    let after = |marker: &str| path.split_once(marker).and_then(|(_, rest)| rest.split('/').next());
+    if let Some(id) = after("cdn.7tv.app/emote/") {
+        (true, format!("https://7tv.app/emotes/{id}"))
+    } else if let Some(id) = after("cdn.betterttv.net/emote/") {
+        (true, format!("https://betterttv.com/emotes/{id}"))
+    } else if let Some(id) = after("cdn.frankerfacez.com/emote/") {
+        (true, format!("https://www.frankerfacez.com/emoticon/{id}"))
+    } else {
+        (false, path.to_owned())
+    }
+}
+
+/// Context menu entries shared by the chat and the picker.
+pub fn link_menu(ui: &mut egui::Ui, url: &str) {
+    let (has_page, link) = page_url(url);
+    if ui.button("Copy emote link").clicked() {
+        ui.ctx().copy_text(link.clone());
+        ui.close();
+    }
+    if has_page && ui.button("Open emote page").clicked() {
+        if let Err(e) = std::process::Command::new("xdg-open").arg(&link).spawn() {
+            eprintln!("could not open the browser: {e}");
+        }
+        ui.close();
     }
 }
 
